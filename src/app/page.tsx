@@ -1,20 +1,22 @@
 "use client";
-import { useWallets } from "@privy-io/react-auth/solana";
-import { useSignAndSendTransaction } from "@privy-io/react-auth/solana";
+import Link from "next/link";
+import { useSignAndSendTransaction, useWallets, useStandardWallets } from "@privy-io/react-auth/solana";
 import { usePrivy } from "@privy-io/react-auth";
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  createSolanaRpc,
   address,
   pipe,
   createTransactionMessage,
-  setTransactionMessageFeePayer,
-  setTransactionMessageLifetimeUsingBlockhash,
-  appendTransactionMessageInstruction,
   compileTransaction,
   getTransactionEncoder,
   type Address,
   type Instruction,
+  type Base64EncodedWireTransaction,
+  appendTransactionMessageInstructions,
+  setTransactionMessageFeePayer,
+  createSolanaRpc,
+  setTransactionMessageLifetimeUsingBlockhash,
+  getBase64Decoder,
 } from "@solana/kit";
 import {
   PROGRAM_ID,
@@ -26,28 +28,26 @@ import {
   createCommitIx,
   createUndelegateIx,
   createIncrementAndCommitIx,
+  baseRpc,
+  erRpc,
   isDelegated as isDelegatedFn,
 } from "@/lib/er-counter";
-
-const BASE_RPC_URL = "http://localhost:8899";
-const ER_RPC_URL = "http://localhost:7799";
-
-const baseRpc = createSolanaRpc(BASE_RPC_URL);
-const erRpc = createSolanaRpc(ER_RPC_URL);
 
 export default function Home() {
   const { ready: privyReady, authenticated, login, logout } = usePrivy();
   const { wallets } = useWallets();
-  const { signAndSendTransaction } = useSignAndSendTransaction();
-
+  useStandardWallets();
+  useSignAndSendTransaction();
   const [count, setCount] = useState<number | null>(null);
   const [loading, setLoading] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [isDelegated, setIsDelegated] = useState(false);
-  const [ready, setReady] = useState(false);
   const [counterPDA, setCounterPDA] = useState<Address | null>(null);
 
-  const wallet = wallets?.[0];
+  const wallet = useMemo(() => {
+    return wallets[0];
+  }, [wallets]);
+
   const walletAddress = wallet ? address(wallet.address) : null;
 
   const log = (msg: string) =>
@@ -55,98 +55,86 @@ export default function Home() {
 
   // ─── Init ─────────────────────────────────────────────────────────────────
   useEffect(() => {
-    (async () => {
-      const pda = await getCounterPDA();
-      setCounterPDA(pda);
-      setReady(true);
-      log("Ready");
-    })();
+    getCounterPDA().then(setCounterPDA);
+    isDelegatedFn().then(setIsDelegated);
+    refresh();
   }, []);
 
-  // ─── Check delegation + fetch count on load ──────────────────────────────
-  useEffect(() => {
-    if (!ready || !walletAddress) return;
-    (async () => {
-      const del = await isDelegatedFn(baseRpc);
-      setIsDelegated(del);
-      log(del ? "Account is delegated (ER)" : "Account on base layer");
-      const rpc = del ? erRpc : baseRpc;
-      const val = await fetchCounter(rpc);
-      setCount(val);
-    })();
-  }, [ready, walletAddress]);
-
   // ─── Build encoded tx WITH blockhash ──────────────────────────────────────
-  const buildTx = useCallback(
-    async (instruction: Instruction, rpc: ReturnType<typeof createSolanaRpc>) => {
-      if (!walletAddress) throw new Error("No wallet");
+  const buildTx = async (instruction: Instruction, rpc: ReturnType<typeof createSolanaRpc>, _isDelegated: boolean = false) => {
+    if (!walletAddress) throw new Error("No wallet");
 
-      const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
+    const { value: blockhash } = await rpc.getLatestBlockhash().send();
 
-      return pipe(
-        createTransactionMessage({ version: 0 }),
-        (tx) => setTransactionMessageFeePayer(walletAddress, tx),
-        (tx) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, tx),
-        (tx) => appendTransactionMessageInstruction(instruction, tx),
-      );
-    },
-    [walletAddress]
-  );
+    console.log('blockhash', blockhash);
+
+    return pipe(
+      createTransactionMessage({ version: 0 }),
+      (tx) => setTransactionMessageFeePayer(walletAddress, tx),
+      (tx) => setTransactionMessageLifetimeUsingBlockhash(blockhash, tx),
+      (tx) => appendTransactionMessageInstructions([instruction], tx),
+      (tx) => compileTransaction(tx),
+      (tx) => new Uint8Array(getTransactionEncoder().encode(tx)),
+    );
+  }
 
   // ─── Send to BASE layer (Privy signs + sends via its RPC) ────────────────
-  const sendToBase = useCallback(
-    async (instruction: Instruction, label: string) => {
-      if (!wallet) throw new Error("No wallet");
-      const start = Date.now();
+  const sendToBase = async (instruction: Instruction, label: string) => {
+    if (!wallet) throw new Error("No wallet");
+    const start = Date.now();
 
-      const transaction = await buildTx(instruction, baseRpc);
+    const transaction = await buildTx(instruction, baseRpc);
 
-      const compiledTransaction = compileTransaction(transaction);
-      const encodedTransaction = new Uint8Array(getTransactionEncoder().encode(compiledTransaction));
+    const { signedTransaction } = await wallet.signTransaction({
+      transaction: transaction,
+      options: {
+        preflightCommitment: 'confirmed'
+      }
+    });
 
-      const result = await signAndSendTransaction({
-        chain: "solana:devnet",
-        transaction: encodedTransaction,
-        wallet,
-      });
+    const decoder = getBase64Decoder();
+    const base64Tx = decoder.decode(signedTransaction) as Base64EncodedWireTransaction;
+    const result = baseRpc.sendTransaction(base64Tx, { encoding: "base64", skipPreflight: true });
 
-      log(`${Date.now() - start}ms (Base) ${label}`);
-      return result;
-    },
-    [wallet, buildTx, signAndSendTransaction]
-  );
+    console.log("result", await result.send());
 
-  // ─── Send to ER (Privy signs only → we send to ER RPC manually) ──────────
-  const sendToER = useCallback(
-    async (instruction: Instruction, label: string) => {
-      if (!wallet) throw new Error("No wallet");
-      const start = Date.now();
+    log(`${Date.now() - start}ms (Base) ${label}`);
+    return result;
+  }
 
-      const transaction = await buildTx(instruction, erRpc);
+  // ─── Send to ER (Privy signs only → raw fetch to ER) ──────────────────────
+  const sendToER = async (instruction: Instruction, label: string) => {
+    if (!wallet) throw new Error("No wallet");
+    const start = Date.now();
 
-      const compiledTransaction = compileTransaction(transaction);
-      const encodedTransaction = new Uint8Array(getTransactionEncoder().encode(compiledTransaction));
+    const transaction = await buildTx(instruction, erRpc);
 
-      const { signature } = await signAndSendTransaction({
-        chain: "solana:testnet",
-        transaction: encodedTransaction,
-        wallet,
-      });
+    const { signedTransaction } = await wallet.signTransaction({
+      transaction: transaction,
+      options: {
+        preflightCommitment: 'confirmed'
+      }
+    });
 
-      log(`${Date.now() - start}ms (ER) ${label}`);
-      return signature;
-    },
-    [wallet, buildTx, signAndSendTransaction]
-  );
+    const decoder = getBase64Decoder();
+    const base64Tx = decoder.decode(signedTransaction) as Base64EncodedWireTransaction;
+    const result = erRpc.sendTransaction(base64Tx, { encoding: "base64", skipPreflight: true });
+
+    console.log("result", await result.send());
+
+    log(`${Date.now() - start}ms (Er) ${label}`);
+    return result;
+  }
 
   // ─── Refresh count ────────────────────────────────────────────────────────
-  const refresh = useCallback(async () => {
+  const refresh = async () => {
     const rpc = isDelegated ? erRpc : baseRpc;
     const value = await fetchCounter(rpc);
     setCount(value);
-  }, [isDelegated]);
+  }
 
   // ─── Actions ──────────────────────────────────────────────────────────────
+
 
   const handleInitialize = async () => {
     if (!walletAddress) return;
@@ -155,6 +143,7 @@ export default function Home() {
       await sendToBase(await createInitializeIx(walletAddress), "Initialize");
       await refresh();
     } catch (e: unknown) {
+      console.error(e);
       log(`Error: ${e instanceof Error ? e.message : String(e)}`);
     }
     setLoading(null);
@@ -164,7 +153,7 @@ export default function Home() {
     if (!walletAddress) return;
     setLoading("delegate");
     try {
-      await sendToBase(await createDelegateIx(walletAddress, true), "Delegate");
+      await sendToBase(await createDelegateIx(walletAddress), "Delegate");
       setIsDelegated(true);
     } catch (e: unknown) {
       log(`Error: ${e instanceof Error ? e.message : String(e)}`);
@@ -183,6 +172,7 @@ export default function Home() {
       }
       await refresh();
     } catch (e: unknown) {
+      console.error(e);
       log(`Error: ${e instanceof Error ? e.message : String(e)}`);
     }
     setLoading(null);
@@ -235,9 +225,17 @@ export default function Home() {
   return (
     <div className="flex flex-col w-full min-h-screen p-4 gap-4 overflow-y-auto bg-zinc-950 text-zinc-100">
       <header className="flex items-center justify-between flex-wrap gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-white">Privy + ER Counter Demo</h1>
-          <p className="text-xs text-zinc-500">@solana/kit + Privy + MagicBlock ER</p>
+        <div className="flex items-center gap-4">
+          <Link
+            href="/rps"
+            className="text-zinc-400 hover:text-white text-sm"
+          >
+            RPS game →
+          </Link>
+          <div>
+            <h1 className="text-xl font-bold text-white">Privy + ER Counter Demo</h1>
+            <p className="text-xs text-zinc-500">@solana/kit + Privy + MagicBlock ER</p>
+          </div>
         </div>
         <div className="flex gap-2">
           {!authenticated ? (
@@ -261,7 +259,7 @@ export default function Home() {
       <div className="text-xs text-zinc-500 mb-2">
         <div>Program: {PROGRAM_ID}</div>
         <div>PDA: {counterPDA ?? "..."}</div>
-        <div>Wallet: {walletAddress ? `${walletAddress.slice(0, 8)}...` : "not connected"}</div>
+        <div>Wallet: {walletAddress ? walletAddress : "not connected"}</div>
         <div>
           Layer:{" "}
           <span className={isDelegated ? "text-green-400" : "text-zinc-400"}>
@@ -295,9 +293,8 @@ export default function Home() {
           <button
             onClick={handleIncrement}
             disabled={!!loading}
-            className={`px-4 py-2 rounded-lg text-left disabled:opacity-50 ${
-              isDelegated ? "bg-green-700 hover:bg-green-600" : "bg-zinc-700 hover:bg-zinc-600"
-            }`}
+            className={`px-4 py-2 rounded-lg text-left disabled:opacity-50 ${isDelegated ? "bg-green-700 hover:bg-green-600" : "bg-zinc-700 hover:bg-zinc-600"
+              }`}
           >
             {loading === "increment" ? "…" : `3. Increment ${isDelegated ? "⚡" : ""}`}
           </button>

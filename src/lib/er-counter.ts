@@ -5,18 +5,13 @@
 import {
   address,
   getProgramDerivedAddress,
-  createTransactionMessage,
-  setTransactionMessageFeePayer,
-  appendTransactionMessageInstructions,
-  compileTransaction,
-  getTransactionEncoder,
-  pipe,
   type Address,
   type Instruction,
+  createSolanaRpc,
+  AccountRole,
 } from "@solana/kit";
 import { SYSTEM_PROGRAM_ADDRESS } from "@solana-program/system";
 import {
-  Connection,
   DELEGATION_PROGRAM_ID,
   MAGIC_CONTEXT_ID,
   MAGIC_PROGRAM_ID,
@@ -25,15 +20,21 @@ import {
   delegateBufferPdaFromDelegatedAccountAndOwnerProgram,
 } from "@magicblock-labs/ephemeral-rollups-kit";
 
-// ─── Account Roles ──────────────────────────────────────────────────────────
-const READONLY = 0 as const;
-const WRITABLE = 1 as const;
-const READONLY_SIGNER = 2 as const;
-const WRITABLE_SIGNER = 3 as const;
+const BASE_RPC_URL = "https://devnet.helius-rpc.com/?api-key=47e79418-59b2-4350-b661-0faa53535814";
+const ER_RPC_URL = "https://devnet-eu.magicblock.app";
+
+
+
+export interface ErRpcApi {
+  getDelegationStatus(delegationRecordPda: Address): Promise<{ isDelegated: boolean }>;
+}
+
+export const baseRpc = createSolanaRpc(BASE_RPC_URL);
+export const erRpc = createSolanaRpc(ER_RPC_URL);
 
 // ─── Program ────────────────────────────────────────────────────────────────
 export const PROGRAM_ID = address(
-  "GnYoN5vp13FE243n1aoSBAipbWtefQk2uzhQyfLTVDL5"
+  "6xWBYwdZ8juUebkz8dkh57vG22g3LHtvLge573neVCws"
 );
 export const COUNTER_SEED = "counter";
 
@@ -48,10 +49,6 @@ const DISC = {
   increment_and_undelegate: new Uint8Array([221, 12, 62, 164, 172, 218, 159, 199]),
 };
 
-export async function getErConnection(): Promise<Connection> {
-  return await Connection.create('http://localhost:7799', 'ws://localhost:7800');
-}
-
 export async function getCounterPDA(): Promise<Address> {
   const [pda] = await getProgramDerivedAddress({
     programAddress: PROGRAM_ID,
@@ -60,38 +57,14 @@ export async function getCounterPDA(): Promise<Address> {
   return pda;
 }
 
-// ─── Build encoded transaction for Privy ────────────────────────────────────
-export async function buildEncodedTransaction(
-  instructions: Instruction[],
-  feePayer: Address,
-  rpc: { getLatestBlockhash(): { send(): Promise<{ value: { blockhash: unknown; lastValidBlockHeight: unknown } }> } }
-): Promise<Uint8Array> {
-  const { value: latestBlockhash } = await rpc.getLatestBlockhash().send();
-
-  return pipe(
-    createTransactionMessage({ version: 0 }),
-    (tx) => setTransactionMessageFeePayer(feePayer, tx),
-    (tx) => {
-      const { blockhash, lastValidBlockHeight } = latestBlockhash;
-      return {
-        ...tx,
-        lifetimeConstraint: { blockhash, lastValidBlockHeight },
-      } as typeof tx;
-    },
-    (tx) => appendTransactionMessageInstructions(instructions, tx),
-    (tx) => compileTransaction(tx),
-    (tx) => new Uint8Array(getTransactionEncoder().encode(tx))
-  );
-}
-
 export async function createInitializeIx(payer: Address): Promise<Instruction> {
   const counterPda = await getCounterPDA();
   return {
     programAddress: PROGRAM_ID,
     accounts: [
-      { address: counterPda, role: WRITABLE },
-      { address: payer, role: WRITABLE_SIGNER },
-      { address: SYSTEM_PROGRAM_ADDRESS, role: READONLY },
+      { address: counterPda, role: AccountRole.WRITABLE },
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
     ],
     data: DISC.initialize,
   };
@@ -101,7 +74,7 @@ export async function createIncrementIx(): Promise<Instruction> {
   const counterPda = await getCounterPDA();
   return {
     programAddress: PROGRAM_ID,
-    accounts: [{ address: counterPda, role: WRITABLE }],
+    accounts: [{ address: counterPda, role: AccountRole.WRITABLE }],
     data: DISC.increment,
   };
 }
@@ -123,22 +96,17 @@ export async function createDelegateIx(
   );
 
   const accounts: Instruction["accounts"] = [
-    { address: payer, role: READONLY_SIGNER },
-    { address: bufferPda, role: WRITABLE },
-    { address: delegationRecordPda, role: WRITABLE },
-    { address: delegationMetadataPda, role: WRITABLE },
-    { address: counterPda, role: WRITABLE },
-    { address: PROGRAM_ID, role: READONLY },
-    { address: DELEGATION_PROGRAM_ID, role: READONLY },
-    { address: SYSTEM_PROGRAM_ADDRESS, role: READONLY },
+    { address: payer, role: AccountRole.READONLY_SIGNER },
+    { address: bufferPda, role: AccountRole.WRITABLE },
+    { address: delegationRecordPda, role: AccountRole.WRITABLE },
+    { address: delegationMetadataPda, role: AccountRole.WRITABLE },
+    { address: counterPda, role: AccountRole.WRITABLE },
+    { address: PROGRAM_ID, role: AccountRole.READONLY },
+    { address: DELEGATION_PROGRAM_ID, role: AccountRole.READONLY },
+    { address: SYSTEM_PROGRAM_ADDRESS, role: AccountRole.READONLY },
     ...(isLocalnet
-      ? [
-          {
-            address: address("mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev"),
-            role: READONLY,
-          },
-        ]
-      : []),
+      ? [{ address: address("mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev"), role: AccountRole.READONLY }]
+      : [{ address: address("MEUGGrYPxKk17hCr7wpT6s8dtNokZj5U2L57vjYMS8e"), role: AccountRole.READONLY }]),
   ];
 
   return {
@@ -153,10 +121,10 @@ export async function createCommitIx(payer: Address): Promise<Instruction> {
   return {
     programAddress: PROGRAM_ID,
     accounts: [
-      { address: payer, role: WRITABLE_SIGNER },
-      { address: counterPda, role: WRITABLE },
-      { address: address(MAGIC_PROGRAM_ID.toString()), role: READONLY },
-      { address: address(MAGIC_CONTEXT_ID.toString()), role: WRITABLE },
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: counterPda, role: AccountRole.WRITABLE },
+      { address: MAGIC_PROGRAM_ID, role: AccountRole.READONLY },
+      { address: MAGIC_CONTEXT_ID, role: AccountRole.WRITABLE },
     ],
     data: DISC.commit,
   };
@@ -167,10 +135,10 @@ export async function createUndelegateIx(payer: Address): Promise<Instruction> {
   return {
     programAddress: PROGRAM_ID,
     accounts: [
-      { address: payer, role: WRITABLE_SIGNER },
-      { address: counterPda, role: WRITABLE },
-      { address: address(MAGIC_PROGRAM_ID.toString()), role: READONLY },
-      { address: address(MAGIC_CONTEXT_ID.toString()), role: WRITABLE },
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: counterPda, role: AccountRole.WRITABLE },
+      { address: MAGIC_PROGRAM_ID, role: AccountRole.READONLY },
+      { address: MAGIC_CONTEXT_ID, role: AccountRole.WRITABLE },
     ],
     data: DISC.undelegate,
   };
@@ -183,10 +151,10 @@ export async function createIncrementAndCommitIx(
   return {
     programAddress: PROGRAM_ID,
     accounts: [
-      { address: payer, role: WRITABLE_SIGNER },
-      { address: counterPda, role: WRITABLE },
-      { address: address(MAGIC_PROGRAM_ID.toString()), role: READONLY },
-      { address: address(MAGIC_CONTEXT_ID.toString()), role: WRITABLE },
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: counterPda, role: AccountRole.WRITABLE },
+      { address: MAGIC_PROGRAM_ID, role: AccountRole.READONLY },
+      { address: MAGIC_CONTEXT_ID, role: AccountRole.WRITABLE },
     ],
     data: DISC.increment_and_commit,
   };
@@ -199,24 +167,23 @@ export async function createIncrementAndUndelegateIx(
   return {
     programAddress: PROGRAM_ID,
     accounts: [
-      { address: payer, role: WRITABLE_SIGNER },
-      { address: counterPda, role: WRITABLE },
-      { address: address(MAGIC_PROGRAM_ID.toString()), role: READONLY },
-      { address: address(MAGIC_CONTEXT_ID.toString()), role: WRITABLE },
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: counterPda, role: AccountRole.WRITABLE },
+      { address: MAGIC_PROGRAM_ID, role: AccountRole.READONLY },
+      { address: MAGIC_CONTEXT_ID, role: AccountRole.WRITABLE },
     ],
     data: DISC.increment_and_undelegate,
   };
 }
 
-export async function isDelegated(rpc: { getAccountInfo(...args: unknown[]): { send(): Promise<{ value: unknown }> } }): Promise<boolean> {
+export async function isDelegated(): Promise<boolean> {
   const counterPda = await getCounterPDA();
-  const delegationRecordPda = await delegationRecordPdaFromDelegatedAccount(
-    counterPda
-  );
-  const account = await rpc
-    .getAccountInfo(delegationRecordPda, { encoding: "base64" })
+  const account = await erRpc
+    // @ts-ignore
+    .getDelegationStatus(counterPda)
     .send();
-  return account.value !== null;
+
+  return account?.isDelegated;
 }
 
 export async function fetchCounter(rpc: { getAccountInfo(...args: unknown[]): { send(): Promise<{ value: { data: string[] } | null }> } }): Promise<number | null> {
@@ -228,4 +195,12 @@ export async function fetchCounter(rpc: { getAccountInfo(...args: unknown[]): { 
   const data = Buffer.from(account.value.data[0], "base64");
   const count = data.readBigUInt64LE(8);
   return Number(count);
+}
+
+export async function getBlockhashForAccounts(rpc: { getBlockhashForAccounts(...args: unknown[]): { send(): Promise<any> } }): Promise<any> {
+  const counterPda = await getCounterPDA();
+  const { value } = await rpc.getBlockhashForAccounts([counterPda]).send();
+  return {
+    value
+  };
 }
